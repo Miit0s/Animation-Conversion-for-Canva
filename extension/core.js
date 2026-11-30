@@ -121,7 +121,6 @@
       W.forEach((it, wi) => { if (!worder.has(it.A)) worder.set(it.A, wi); }); // stale/duplicate ids: first wins
       const autos = [], clicks = new Map(), unknownKeys = [];
       (p.E || []).forEach((e, ei) => {
-        // Canva omits coordinates that are exactly 0, so a missing top/left means 0; size must be present.
         if (typeof e.D !== "number" || typeof e.C !== "number") return;
         const id = e._ || `p${sn}e${ei}`;
         const el = { id, type: ELEMENT_TYPES[e["A?"]] || "other", x: e.B || 0, y: e.A || 0, w: e.D, h: e.C, z: ei };
@@ -129,13 +128,11 @@
         if (t) el.text = t;
         slide.elements.push(el);
 
-        // Étape de clic : ancien format (e.Z) ou nouveau format (e.W = {groupe: idÉtape})
         let z = e.Z;
         if (z == null && e.W && typeof e.W === "object") { const v = Object.values(e.W)[0]; if (v != null) z = v; }
 
         let x = e.X;
         if (!x && z != null && worder.has(z)) {
-          // Nouveau format (2026) : plus de e.X, l'élément est seulement rattaché à une étape de page.W
           const st = stepDesc.get(z) || {};
           if (st.B !== "B" || st.C !== "B") warnings.push(`Slide ${sn}: unknown step type (B=${st.B}, C=${st.C}); treated as "Appear".`);
           x = { name: "Appear", B: {} };
