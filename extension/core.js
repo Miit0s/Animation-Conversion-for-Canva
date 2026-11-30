@@ -95,6 +95,17 @@
     return null;
   }
 
+  // A video "play" step is not a visual animation; it is reported separately from regular animations
+  const isRegular = (a) => a.effect !== "play";
+
+  // Canva video element: the picture container e.a holds a video descriptor in e.a.I (a picture has e.a.B instead).
+  // In e.a.I, F:"A" = play once, F:"B" = loop (seen by comparing the same video with "Loop" off and on).
+  // Canva always starts a video as soon as its slide appears.
+  function videoOf(e) {
+    const v = e && e.a && e.a.I;
+    return v && typeof v === "object" && typeof v.A === "string" ? v : null;
+  }
+
   /**
    * Trigger rules (verified against a hand-built reference deck):
    *  - element has animation X and no step id Z      -> automatic, plays when the slide appears
@@ -119,7 +130,7 @@
       const worder = new Map();
       const stepDesc = new Map(W.map((it) => [it.A, it]));
       W.forEach((it, wi) => { if (!worder.has(it.A)) worder.set(it.A, wi); }); // stale/duplicate ids: first wins
-      const autos = [], clicks = new Map(), unknownKeys = [];
+      const autos = [], plays = [], clicks = new Map(), unknownKeys = [];
       (p.E || []).forEach((e, ei) => {
         if (typeof e.D !== "number" || typeof e.C !== "number") return;
         const id = e._ || `p${sn}e${ei}`;
@@ -127,6 +138,14 @@
         const t = textOf(e);
         if (t) el.text = t;
         slide.elements.push(el);
+
+        const vid = videoOf(e);
+        if (vid) {
+          // Videos start automatically in Canva; PowerPoint needs an explicit "play" step (and a loop flag) for that
+          el.type = "video";
+          el.loop = vid.F === "B";
+          plays.push({ target: id, effect: "play", loop: el.loop, durationMs: 1, canva: { id: null, name: el.loop ? "Play video (loop)" : "Play video", step: null } });
+        }
 
         let z = e.Z;
         if (z == null && e.W && typeof e.W === "object") { const v = Object.values(e.W)[0]; if (v != null) z = v; }
@@ -163,6 +182,8 @@
         const oddO = Object.keys(o).filter((k) => !KNOWN_OPTION_KEYS.has(k));
         if (odd.length || oddX.length || oddO.length) unknownKeys.push(...odd.map((k) => "element." + k), ...oddX.map((k) => "animation." + k), ...oddO.map((k) => "options." + k));
       });
+      // The first video starts "after previous" (what PowerPoint writes for "Start: automatically"), the others with it
+      plays.forEach((a, k) => { a.trigger = k === 0 ? "afterPrevious" : "withPrevious"; slide.animations.push(a); });
       autos.forEach((a, k) => {
         a.trigger = "withPrevious";
         if (k && opts.staggerMs) a.delayMs = k * opts.staggerMs;
@@ -191,7 +212,7 @@
   // ------------------------------------------------------------------ PowerPoint timing XML
   const NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main";
   const DIRS = { bottom: [4, 4, "down"], top: [1, 1, "up"], left: [8, 8, "left"], right: [2, 2, "right"] };
-  const SUPPORTED = new Set(["appear", "fade", "fly", "wipe", "zoom"]);
+  const SUPPORTED = new Set(["appear", "fade", "fly", "wipe", "zoom", "play"]);
 
   function resolveEffect(a, warnings) {
     let eff = a.effect, d = a.direction;
@@ -207,6 +228,13 @@
     const delay = Math.max(0, Math.round(a.delayMs || 0));
     const tgt = `<p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl>`;
     const parId = ids.next();
+    if (eff === "play") { // start playing a video / audio shape (PowerPoint "mediacall" effect)
+      const cmd = `<p:cmd type="call" cmd="playFrom(0.0)"><p:cBhvr><p:cTn id="${ids.next()}" dur="1" fill="hold"/>${tgt}</p:cBhvr></p:cmd>`;
+      return {
+        xml: `<p:par><p:cTn id="${parId}" presetID="1" presetClass="mediacall" presetSubtype="0" fill="hold" nodeType="${nodeType}"><p:stCondLst><p:cond delay="${delay}"/></p:stCondLst><p:childTnLst>${cmd}</p:childTnLst></p:cTn></p:par>`,
+        endMs: 1 + delay,
+      };
+    }
     const vis = () => `<p:set><p:cBhvr><p:cTn id="${ids.next()}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn>${tgt}<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set>`;
     const fx = (f) => `<p:animEffect transition="in" filter="${f}"><p:cBhvr><p:cTn id="${ids.next()}" dur="${dur}"/>${tgt}</p:cBhvr></p:animEffect>`;
     const attr = (name, from, to) => `<p:anim calcmode="lin" valueType="num"><p:cBhvr additive="base"><p:cTn id="${ids.next()}" dur="${dur}" fill="hold"/>${tgt}<p:attrNameLst><p:attrName>${name}</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm="0"><p:val><p:strVal val="${from}"/></p:val></p:tav><p:tav tm="100000"><p:val><p:strVal val="${to}"/></p:val></p:tav></p:tavLst></p:anim>`;
@@ -259,7 +287,15 @@
       const cond = '<p:cond delay="indefinite"/>' + (g.auto ? '<p:cond evt="onBegin" delay="0"><p:tn val="2"/></p:cond>' : "");
       out += `<p:par><p:cTn id="${outerId}" fill="hold"><p:stCondLst>${cond}</p:stCondLst><p:childTnLst>${stepsXml}</p:childTnLst></p:cTn></p:par>`;
     }
-    return `<p:timing xmlns:p="${NS_P}"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>${out}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`;
+    // One media node per played video; repeatCount="indefinite" is PowerPoint's "Loop until stopped"
+    let media = "";
+    const seenMedia = new Set();
+    for (const a of animations) {
+      if (a.effect !== "play" || !(a.target in spids) || seenMedia.has(a.target)) continue;
+      seenMedia.add(a.target);
+      media += `<p:video><p:cMediaNode vol="80000"><p:cTn id="${ids.next()}"${a.loop ? ' repeatCount="indefinite"' : ""} fill="hold" display="0"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:endCondLst><p:cond evt="onStopAudio" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:endCondLst></p:cTn><p:tgtEl><p:spTgt spid="${spids[a.target]}"/></p:tgtEl></p:cMediaNode></p:video>`;
+    }
+    return `<p:timing xmlns:p="${NS_P}"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>${out}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>${media}</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`;
   }
 
   function buildTransitionXml(t) {
@@ -303,7 +339,7 @@
       if (!c || !bbox) continue;
       const paras = Array.from(s.getElementsByTagNameNS(NS_A, "p")).map((p) => Array.from(p.getElementsByTagNameNS(NS_A, "t")).map((t) => t.textContent).join(""));
       const text = paras.join(" ").trim();
-      out.push({ id: c.getAttribute("id"), bbox, text: text || null, hasText: s.localName === "sp" && s.getElementsByTagNameNS(NS_P, "txBody").length > 0 });
+      out.push({ id: c.getAttribute("id"), bbox, text: text || null, hasText: s.localName === "sp" && s.getElementsByTagNameNS(NS_P, "txBody").length > 0, video: !!firstDesc(s, "videoFile") });
     }
     return out;
   }
@@ -802,12 +838,21 @@
       const byId = new Map(s.elements.map((e) => [e.id, e]));
       const used = new Set(), spids = {};
       let unmatched = 0;
+      const matched = new Map(); // one Canva element always maps to the same PPTX shape (e.g. a video that also has an entrance animation)
       for (const a of s.animations) {
         const el = byId.get(a.target);
         if (!el) continue;
-        const { shape, cost } = matchShape(el, shapes, scale, used);
-        if (!shape || cost > 100 * scale) { unmatched++; warnings.push(`Slide ${i + 1}: couldn't find the PPTX shape for an animated ${el.type}${el.text ? ` ("${el.text.slice(0, 30)}")` : ""}; its animation was skipped.`); continue; }
-        used.add(shape.id); spids[a.target] = shape.id;
+        if (!matched.has(a.target)) {
+          const { shape, cost } = matchShape(el, shapes, scale, used);
+          const ok = shape && cost <= 100 * scale;
+          if (ok) used.add(shape.id);
+          else { unmatched++; warnings.push(`Slide ${i + 1}: couldn't find the PPTX shape for an animated ${el.type}${el.text ? ` ("${el.text.slice(0, 30)}")` : ""}; its animation was skipped.`); }
+          matched.set(a.target, ok ? shape : null);
+        }
+        const shape = matched.get(a.target);
+        if (!shape) continue;
+        if (a.effect === "play" && !shape.video) { warnings.push(`Slide ${i + 1}: the matching PPTX shape isn't a video; its autoplay/loop was skipped.`); continue; }
+        spids[a.target] = shape.id;
       }
       const sub = [];
       const trXml = buildTransitionXml(s.transition);
@@ -832,9 +877,12 @@
       }
       report.slides.push({
         textFixes, textPictures: rz.done,
-        slide: i + 1, animations: s.animations.length, applied: Object.keys(spids).length, unmatched,
-        clicks: s.animations.filter((a) => a.trigger === "onClick").length,
-        auto: s.animations.filter((a) => a.trigger !== "onClick").length,
+        // Video "play" steps are reported on their own (videos / videoLoops), not as regular animations
+        slide: i + 1, animations: s.animations.filter(isRegular).length, applied: s.animations.filter((a) => isRegular(a) && a.target in spids).length, unmatched,
+        clicks: s.animations.filter((a) => isRegular(a) && a.trigger === "onClick").length,
+        auto: s.animations.filter((a) => isRegular(a) && a.trigger !== "onClick").length,
+        videos: s.animations.filter((a) => a.effect === "play" && a.target in spids).length,
+        videoLoops: s.animations.filter((a) => a.effect === "play" && a.loop && a.target in spids).length,
         transition: !!s.transition,
       });
     }
@@ -845,8 +893,10 @@
   function breakdown(ir) {
     return ir.slides.map((s, i) => ({
       slide: i + 1,
-      auto: s.animations.filter((a) => a.canva.step == null).length,
-      clickSteps: s.animations.filter((a) => a.trigger === "onClick").length,
+      auto: s.animations.filter((a) => isRegular(a) && a.canva.step == null).length,
+      clickSteps: s.animations.filter((a) => isRegular(a) && a.trigger === "onClick").length,
+      videos: s.animations.filter((a) => a.effect === "play").length,
+      loops: s.animations.filter((a) => a.effect === "play" && a.loop).length,
       total: s.animations.length,
     })).filter((r) => r.total);
   }
@@ -875,9 +925,12 @@
 
   function summarize(ir) {
     const slides = ir.slides.length;
-    const anims = ir.slides.reduce((n, s) => n + s.animations.length, 0);
-    const clicks = ir.slides.reduce((n, s) => n + s.animations.filter((a) => a.trigger === "onClick").length, 0);
-    return { slides, animations: anims, clickSteps: clicks, title: ir.title };
+    // "animations" counts regular animations only; videos set to autoplay are counted separately
+    const anims = ir.slides.reduce((n, s) => n + s.animations.filter(isRegular).length, 0);
+    const clicks = ir.slides.reduce((n, s) => n + s.animations.filter((a) => isRegular(a) && a.trigger === "onClick").length, 0);
+    const videos = ir.slides.reduce((n, s) => n + s.animations.filter((a) => a.effect === "play").length, 0);
+    const videoLoops = ir.slides.reduce((n, s) => n + s.animations.filter((a) => a.effect === "play" && a.loop).length, 0);
+    return { slides, animations: anims, clickSteps: clicks, videos, videoLoops, title: ir.title };
   }
 
   return { _embeddedFaces: embeddedFaces, DEFAULTS, ELEMENT_ANIMS, TO_PPT, jsUnescape, loadBootstrap, findPages, convert, extractFromHtml, buildTimingXml, buildTransitionXml, injectIntoPptx, summarize, breakdown, listAnimations, supportData };

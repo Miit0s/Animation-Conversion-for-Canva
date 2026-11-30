@@ -5,7 +5,7 @@ const status = (html, cls) => { $("status").className = "status " + (cls || "");
 
 async function refreshSaved() {
   const { saved } = await chrome.storage.local.get("saved");
-  if (saved) { try { const d = describe(saved.html); $("open").disabled = false; status(`Last read: <b>${d.summary.slides}</b> slides · <b>${d.summary.animations}</b> animations · ${d.summary.clickSteps} on click`, "ok"); } catch (_) { /* old/invalid data */ } }
+  if (saved) { try { const d = describe(saved.html); $("open").disabled = false; status(`Last read: <b>${d.summary.slides}</b> slides · <b>${d.summary.animations}</b> animations · ${d.summary.clickSteps} on click${d.summary.videos ? ` · <b>${d.summary.videos}</b> video${d.summary.videos > 1 ? "s" : ""}` : ""}`, "ok"); } catch (_) { /* old/invalid data */ } }
 }
 
 $("read").onclick = async () => {
@@ -21,10 +21,13 @@ $("read").onclick = async () => {
     try { d = describe(r.html); } catch (e) { status(e.message, "err"); return; }
     await chrome.storage.local.set({ saved: { html: r.html, url: r.url, at: Date.now() } });
     $("open").disabled = false;
-    const none = d.summary.animations === 0;
-    const per = d.breakdown.map((b) => `Slide ${b.slide}: ${b.auto} auto · ${b.clickSteps} click`).join("<br>");
-    status(none ? "This design has no animations. Add some in Canva (Animate), wait for it to save, and read again."
-      : `Found <b>${d.summary.animations}</b> animations on <b>${d.summary.slides}</b> slides (<b>${d.summary.clickSteps} on click</b>).<br><small>${per}</small><br>Now download the PPTX from Canva, then open the converter.`, none ? "err" : "ok");
+    // Nothing to convert only if there are neither animations nor videos
+    const none = d.summary.animations === 0 && d.summary.videos === 0;
+    const per = d.breakdown.map((b) => `Slide ${b.slide}: ${b.auto} auto · ${b.clickSteps} click${b.videos ? ` · ${b.videos} video${b.videos > 1 ? "s" : ""}` : ""}`).join("<br>");
+    const v = d.summary.videos, l = d.summary.videoLoops;
+    const videoInfo = v ? `<br><b>${v}</b> video${v > 1 ? "s" : ""} detected: will start automatically when the slide appears${l ? ` (${l} on loop)` : ""}.` : "";
+    status(none ? "This design has no animations or videos. Add some in Canva (Animate), wait for it to save, and read again."
+      : `Found <b>${d.summary.animations}</b> animations on <b>${d.summary.slides}</b> slides (<b>${d.summary.clickSteps} on click</b>).${videoInfo}<br><small>${per}</small><br>Now download the PPTX from Canva, then open the converter.`, none ? "err" : "ok");
   });
 };
 $("open").onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL("converter.html") });
