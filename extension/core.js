@@ -19,6 +19,7 @@
   };
   // Canva effect -> [PowerPoint effect, default entry side, approximate?]
   const TO_PPT = {
+    Appear: ["appear", null, false],
     Fade: ["fade", null, false], Rise: ["fly", "bottom", false], Pan: ["fly", "left", false],
     Wipe: ["wipe", "left", false], Pop: ["zoom", null, false],
     Baseline: ["wipe", "top", true], Block: ["wipe", "left", true], Typewriter: ["wipe", "left", true],
@@ -50,9 +51,25 @@
   }
 
   function loadBootstrap(html) {
-    const m = html.match(/window\['bootstrap'\] = JSON\.parse\('((?:[^'\\]|\\[\s\S])*)'\)/);
-    if (!m) throw new Error("This page doesn't contain a Canva design (open a design in the editor and try again).");
-    return JSON.parse(jsUnescape(m[1]));
+    const m = html.match(/<([a-z]+)[^>]*id=["']__bootstrap_json__["'][^>]*>([\s\S]*?)<\/\1>/i);
+    if (m) {
+      let jsonText = m[2];
+      if (m[1].toLowerCase() !== 'script') {
+        jsonText = jsonText.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
+      }
+      try {
+        return JSON.parse(jsonText.trim());
+      } catch (e) {
+        try { return JSON.parse(jsUnescape(jsonText.trim())); } catch(e2) {}
+      }
+    }
+
+    const oldM = html.match(/window\['bootstrap'\] = JSON\.parse\('((?:[^'\\]|\\[\s\S])*)'\)/);
+    if (oldM) {
+      return JSON.parse(jsUnescape(oldM[1]));
+    }
+
+    throw new Error("This page doesn't contain a Canva design (open a design in the editor and try again).");
   }
 
   function findPages(boot) {
@@ -100,6 +117,7 @@
       }
       const W = Array.isArray(p.W) ? p.W : [];
       const worder = new Map();
+      const stepDesc = new Map(W.map((it) => [it.A, it]));
       W.forEach((it, wi) => { if (!worder.has(it.A)) worder.set(it.A, wi); }); // stale/duplicate ids: first wins
       const autos = [], clicks = new Map(), unknownKeys = [];
       (p.E || []).forEach((e, ei) => {
@@ -110,10 +128,21 @@
         const t = textOf(e);
         if (t) el.text = t;
         slide.elements.push(el);
-        const x = e.X;
+
+        // Étape de clic : ancien format (e.Z) ou nouveau format (e.W = {groupe: idÉtape})
+        let z = e.Z;
+        if (z == null && e.W && typeof e.W === "object") { const v = Object.values(e.W)[0]; if (v != null) z = v; }
+
+        let x = e.X;
+        if (!x && z != null && worder.has(z)) {
+          // Nouveau format (2026) : plus de e.X, l'élément est seulement rattaché à une étape de page.W
+          const st = stepDesc.get(z) || {};
+          if (st.B !== "B" || st.C !== "B") warnings.push(`Slide ${sn}: unknown step type (B=${st.B}, C=${st.C}); treated as "Appear".`);
+          x = { name: "Appear", B: {} };
+        }
         if (!x) return;
         const aid = x.A;
-        const name = ELEMENT_ANIMS[aid] || `unknown-${aid}`;
+        const name = x.name || ELEMENT_ANIMS[aid] || `unknown-${aid}`;
         const o = x.B || {};
         let tgt = TO_PPT[name];
         if (!tgt) {
@@ -123,20 +152,17 @@
           warnings.push(`Slide ${sn}: Canva "${name}" has no PowerPoint equivalent; approximated as ${tgt[0]}.`);
         }
         const dur = ((o.G && typeof o.G.A === "number") ? o.G.A / 1000 : opts.defaultDurationMs);
-        const a = { target: id, effect: tgt[0], durationMs: Math.round(dur), canva: { id: aid, name, step: e.Z } };
+        const a = { target: id, effect: tgt[0], durationMs: Math.round(dur), canva: { id: aid, name, step: z } };
         const dir = DIR_ENUM[o.C] || tgt[1];
         if (dir) a.direction = dir;
-        // A click step id is stored either directly (Z) or via a per-element link map (W: {group: stepId}).
-        let z = e.Z;
-        if (z == null && e.W && typeof e.W === "object") { const v = Object.values(e.W)[0]; if (v != null) z = v; }
-        a.canva.step = z;
-        if (z != null) {                       // has a step id => it is an on-click step
+        if (z != null) {
           if (!clicks.has(z)) clicks.set(z, { order: worder.has(z) ? worder.get(z) : 1e6 + ei, items: [] });
           clicks.get(z).items.push(a);
           if (!worder.has(z)) warnings.push(`Slide ${sn}: a click step isn't in Canva's step order list; it was placed by stacking order.`);
         } else autos.push(a);
+
         const odd = Object.keys(e).filter((k) => !KNOWN_ELEMENT_KEYS.has(k));
-        const oddX = Object.keys(x).filter((k) => !["A?", "A", "B"].includes(k));
+        const oddX = Object.keys(x).filter((k) => !["A?", "A", "B", "name"].includes(k));
         const oddO = Object.keys(o).filter((k) => !KNOWN_OPTION_KEYS.has(k));
         if (odd.length || oddX.length || oddO.length) unknownKeys.push(...odd.map((k) => "element." + k), ...oddX.map((k) => "animation." + k), ...oddO.map((k) => "options." + k));
       });
