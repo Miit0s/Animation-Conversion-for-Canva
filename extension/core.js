@@ -95,15 +95,29 @@
     return null;
   }
 
-  // A video "play" step is not a visual animation; it is reported separately from regular animations
-  const isRegular = (a) => a.effect !== "play";
+  // Key used to untick one animation row in the converter (a video has an entrance row and a play row)
+  // An entrance copied onto a video taken out of an animated group (copyOf = the group) shares the group's key.
+  const animKey = (s, a) => s.id + ":" + (a.copyOf || a.target) + (a.effect === "play" ? ":play" : "");
+
+  // A video "play" step (or the entrance copied for a video taken out of a group) is not a regular animation:
+  // it is reported separately from the animations the user actually set in Canva
+  const isRegular = (a) => a.effect !== "play" && !a.copyOf;
 
   // Canva video element: the picture container e.a holds a video descriptor in e.a.I (a picture has e.a.B instead).
-  // In e.a.I, F:"A" = play once, F:"B" = loop (seen by comparing the same video with "Loop" off and on).
-  // Canva always starts a video as soon as its slide appears.
+  // In e.a.I: F:"A" = play once, F:"B" = loop; I:true = starts automatically (both seen by comparing test videos).
   function videoOf(e) {
     const v = e && e.a && e.a.I;
     return v && typeof v === "object" && typeof v.A === "string" ? v : null;
+  }
+
+  // Videos nested anywhere inside a Canva group (children are in e.c), in drawing order
+  function groupVideos(children, out) {
+    for (const c of children || []) {
+      const v = videoOf(c);
+      if (v) out.push({ c, v });
+      else if (Array.isArray(c.c)) groupVideos(c.c, out);
+    }
+    return out;
   }
 
   /**
@@ -124,7 +138,7 @@
       const slide = { id: "s" + sn, elements: [], animations: [] };
       if (p.O) {
         slide.transition = { type: "fade", duration: (p.O.B || 500000) / 1e6 };
-        warnings.push(`Slide ${sn}: has a page transition; its exact type can't be read yet, so a fade is used.`);
+        warnings.push(`Slide ${sn}: has a page transition to the next slide; its exact type can't be read yet, so a fade is used.`);
       }
       const W = Array.isArray(p.W) ? p.W : [];
       const worder = new Map();
@@ -139,12 +153,25 @@
         if (t) el.text = t;
         slide.elements.push(el);
 
+        // Videos that must start automatically: the element itself, or the videos inside it when it is a group.
+        // PowerPoint needs an explicit "play" step (and a loop flag) for that. A video that does not autoplay in
+        // Canva gets no step at all, so it keeps PowerPoint's default (play on click).
         const vid = videoOf(e);
+        const vids = [];
+        const playFor = (v) => ({ target: v.id, effect: "play", loop: v.loop, durationMs: 1, canva: { id: null, name: v.loop ? "Play video (loop)" : "Play video", step: null } });
         if (vid) {
-          // Videos start automatically in Canva; PowerPoint needs an explicit "play" step (and a loop flag) for that
           el.type = "video";
           el.loop = vid.F === "B";
-          plays.push({ target: id, effect: "play", loop: el.loop, durationMs: 1, canva: { id: null, name: el.loop ? "Play video (loop)" : "Play video", step: null } });
+          el.autoplay = vid.I === true;
+          if (el.autoplay) vids.push({ id, loop: el.loop });
+        } else if (Array.isArray(e.c)) {
+          groupVideos(e.c, []).forEach(({ c, v }, k) => {
+            const cid = c._ || `${id}v${k}`;
+            const loop = v.F === "B", autoplay = v.I === true;
+            // parent/videoIndex let the converter find this video inside the group's PPTX counterpart
+            slide.elements.push({ id: cid, type: "video", parent: id, videoIndex: k, x: c.B || 0, y: c.A || 0, w: c.D, h: c.C, z: ei, loop, autoplay });
+            if (autoplay) vids.push({ id: cid, loop, inGroup: true });
+          });
         }
 
         let z = e.Z;
@@ -156,7 +183,7 @@
           if (st.B !== "B" || st.C !== "B") warnings.push(`Slide ${sn}: unknown step type (B=${st.B}, C=${st.C}); treated as "Appear".`);
           x = { name: "Appear", B: {} };
         }
-        if (!x) return;
+        if (!x) { vids.forEach((v) => plays.push(playFor(v))); return; } // no entrance animation: plays when the slide appears
         const aid = x.A;
         const name = x.name || ELEMENT_ANIMS[aid] || `unknown-${aid}`;
         const o = x.B || {};
@@ -176,6 +203,19 @@
           clicks.get(z).items.push(a);
           if (!worder.has(z)) warnings.push(`Slide ${sn}: a click step isn't in Canva's step order list; it was placed by stacking order.`);
         } else autos.push(a);
+        // The video(s) also appear with an animation (e.g. "spawn on click"): start playing at that very moment,
+        // as a step that runs together with the entrance, instead of at the start of the slide
+        const route = (an) => { if (z != null) clicks.get(z).items.push(an); else autos.push(an); };
+        vids.forEach((v) => {
+          if (v.inGroup) {
+            // PowerPoint can't play a video from inside a group, so it is taken out of the group (see injectIntoPptx);
+            // it then needs the group's entrance too, otherwise it would be visible before the group appears
+            route(Object.assign({}, a, { target: v.id, copyOf: id, canva: Object.assign({}, a.canva) }));
+          }
+          const pa = playFor(v);
+          pa.canva.step = z;
+          route(pa);
+        });
 
         const odd = Object.keys(e).filter((k) => !KNOWN_ELEMENT_KEYS.has(k));
         const oddX = Object.keys(x).filter((k) => !["A?", "A", "B", "name"].includes(k));
@@ -199,13 +239,25 @@
       slide.debug = { pageKeys: Object.keys(p), W: W.map((w) => w.A), animatedKeys: [...new Set(unknownKeys)] };
       ir.slides.push(slide);
     });
+    // Canva stores a transition on the slide it leaves; PowerPoint stores it on the slide it enters (one slide later)
+    const leaving = ir.slides.map((sl) => sl.transition);
+    ir.slides.forEach((sl, k) => { if (k && leaving[k - 1]) sl.transition = leaving[k - 1]; else delete sl.transition; });
+    if (leaving.length && leaving[leaving.length - 1]) warnings.push(`Slide ${leaving.length}: the transition on the last slide has no next slide to lead to; it was ignored.`);
     return { ir, warnings: [...new Set(warnings)] };
   }
 
   function extractFromHtml(html, opts) {
     const r = convert(loadBootstrap(html), opts);
     const skip = opts && opts.skip ? new Set(opts.skip) : null;
-    if (skip) r.ir.slides.forEach((s) => { s.animations = s.animations.filter((a) => !skip.has(s.id + ":" + a.target)); });
+    if (skip) r.ir.slides.forEach((s) => {
+      s.animations = s.animations.filter((a) => !skip.has(animKey(s, a)));
+      // A video whose entrance animation was unticked just autoplays when the slide appears
+      const withEntrance = new Set(s.animations.filter((a) => a.effect !== "play").map((a) => a.target));
+      const orphan = (a) => a.effect === "play" && a.canva.step != null && !withEntrance.has(a.target);
+      const orphans = s.animations.filter(orphan), rest = s.animations.filter((a) => !orphan(a));
+      orphans.forEach((a, k) => { a.canva.step = null; a.trigger = k === 0 ? "afterPrevious" : "withPrevious"; });
+      s.animations = [...orphans, ...rest];
+    });
     return r;
   }
 
@@ -339,7 +391,7 @@
       if (!c || !bbox) continue;
       const paras = Array.from(s.getElementsByTagNameNS(NS_A, "p")).map((p) => Array.from(p.getElementsByTagNameNS(NS_A, "t")).map((t) => t.textContent).join(""));
       const text = paras.join(" ").trim();
-      out.push({ id: c.getAttribute("id"), bbox, text: text || null, hasText: s.localName === "sp" && s.getElementsByTagNameNS(NS_P, "txBody").length > 0, video: !!firstDesc(s, "videoFile") });
+      out.push({ id: c.getAttribute("id"), bbox, text: text || null, hasText: s.localName === "sp" && s.getElementsByTagNameNS(NS_P, "txBody").length > 0, video: !!firstDesc(s, "videoFile"), node: s });
     }
     return out;
   }
@@ -801,6 +853,40 @@
     return out;
   }
 
+  /**
+   * PowerPoint can't start a video that sits inside a group, so the k-th video of the group is moved out to the top
+   * level of the slide, with its position converted from the group's coordinate space to the slide's. It stays in
+   * the same place in the stacking order (below the group if it was its bottom shape, above it otherwise).
+   * Returns { shape } (a shapeInfo-like entry) or { error }.
+   */
+  function takeVideoOutOfGroup(group, k) {
+    if (group.localName === "pic" && firstDesc(group, "videoFile")) return { shape: { id: firstDesc(group, "cNvPr").getAttribute("id"), node: group, video: true } };
+    const pics = Array.from(group.getElementsByTagNameNS(NS_P, "pic")).filter((p) => firstDesc(p, "videoFile"));
+    const pic = pics[k] || (pics.length === 1 ? pics[0] : null);
+    if (!pic) return { error: "no video found inside the matching PPTX group" };
+    const xfrmOf2 = (n) => { const pr = kids(n, n.localName === "grpSp" ? "grpSpPr" : "spPr")[0]; return pr && kids(pr, "xfrm")[0]; };
+    const num = (el, a) => +el.getAttribute(a);
+    const px = xfrmOf2(pic), off = px && kids(px, "off")[0], ext = px && kids(px, "ext")[0];
+    if (!off || !ext) return { error: "the video has no position in the PPTX" };
+    let x = num(off, "x"), y = num(off, "y"), w = num(ext, "cx"), h = num(ext, "cy");
+    for (let g = pic.parentNode; g && g.nodeType === 1 && g.localName === "grpSp"; g = g.parentNode) {
+      const gx = xfrmOf2(g);
+      const go = gx && kids(gx, "off")[0], ge = gx && kids(gx, "ext")[0], co = gx && kids(gx, "chOff")[0], ce = gx && kids(gx, "chExt")[0];
+      if (!go || !ge || !co || !ce) return { error: "the group has no usable coordinates" };
+      if ((+gx.getAttribute("rot") || 0) || ["flipH", "flipV"].some((f) => gx.getAttribute(f) === "1" || gx.getAttribute(f) === "true")) return { error: "the group is rotated or flipped" };
+      const sx = num(ce, "cx") ? num(ge, "cx") / num(ce, "cx") : 1, sy = num(ce, "cy") ? num(ge, "cy") / num(ce, "cy") : 1;
+      x = num(go, "x") + (x - num(co, "x")) * sx; y = num(go, "y") + (y - num(co, "y")) * sy; w *= sx; h *= sy;
+      if (g === group) break;
+    }
+    off.setAttribute("x", String(Math.round(x))); off.setAttribute("y", String(Math.round(y)));
+    ext.setAttribute("cx", String(Math.round(w))); ext.setAttribute("cy", String(Math.round(h)));
+    const drawn = Array.from(group.getElementsByTagName("*")).filter((n) => n.namespaceURI === NS_P && (n.localName === "sp" || n.localName === "pic"));
+    const bottom = drawn[0] === pic;
+    pic.parentNode.removeChild(pic);
+    group.parentNode.insertBefore(pic, bottom ? group : group.nextSibling);
+    return { shape: { id: firstDesc(pic, "cNvPr").getAttribute("id"), node: pic, video: true } };
+  }
+
   async function injectIntoPptx(ir, pptxData, deps, options) {
     const { JSZip, DOMParser, XMLSerializer } = deps;
     const fixText = !options || options.fixText !== false;
@@ -839,17 +925,26 @@
       const used = new Set(), spids = {};
       let unmatched = 0;
       const matched = new Map(); // one Canva element always maps to the same PPTX shape (e.g. a video that also has an entrance animation)
+      const resolve = (el) => {
+        if (matched.has(el.id)) return matched.get(el.id);
+        let shape = null;
+        if (el.parent) { // a video inside a group: find the group first, then take the video out of it
+          const pel = byId.get(el.parent), g = pel && resolve(pel);
+          const r = g ? takeVideoOutOfGroup(g.node, el.videoIndex || 0) : null;
+          shape = r && r.shape || null;
+          if (!shape) { unmatched++; warnings.push(`Slide ${i + 1}: couldn't set up a video inside a group (${r && r.error ? r.error : "group not found in the PPTX"}); its autoplay was skipped.`); }
+        } else {
+          const { shape: sh, cost } = matchShape(el, shapes, scale, used);
+          if (sh && cost <= 100 * scale) { used.add(sh.id); shape = sh; }
+          else { unmatched++; warnings.push(`Slide ${i + 1}: couldn't find the PPTX shape for an animated ${el.type}${el.text ? ` ("${el.text.slice(0, 30)}")` : ""}; its animation was skipped.`); }
+        }
+        matched.set(el.id, shape);
+        return shape;
+      };
       for (const a of s.animations) {
         const el = byId.get(a.target);
         if (!el) continue;
-        if (!matched.has(a.target)) {
-          const { shape, cost } = matchShape(el, shapes, scale, used);
-          const ok = shape && cost <= 100 * scale;
-          if (ok) used.add(shape.id);
-          else { unmatched++; warnings.push(`Slide ${i + 1}: couldn't find the PPTX shape for an animated ${el.type}${el.text ? ` ("${el.text.slice(0, 30)}")` : ""}; its animation was skipped.`); }
-          matched.set(a.target, ok ? shape : null);
-        }
-        const shape = matched.get(a.target);
+        const shape = resolve(el);
         if (!shape) continue;
         if (a.effect === "play" && !shape.video) { warnings.push(`Slide ${i + 1}: the matching PPTX shape isn't a video; its autoplay/loop was skipped.`); continue; }
         spids[a.target] = shape.id;
@@ -907,11 +1002,12 @@
     ir.slides.forEach((s, si) => {
       const byId = new Map(s.elements.map((e) => [e.id, e]));
       s.animations.forEach((a) => {
+        if (a.copyOf) return; // entrance copied for a video taken out of a group: follows the group's own row
         const el = byId.get(a.target) || {};
         const full = el.w >= ir.deck.width * 0.9 && el.h >= ir.deck.height * 0.9;
         const what = el.text ? `text "${el.text.replace(/\s+/g, " ").slice(0, 28)}"`
           : `${el.type || "element"}${full ? " (full slide)" : el.w ? ` (${Math.round(el.w)}×${Math.round(el.h)})` : ""}`;
-        rows.push({ key: s.id + ":" + a.target, slide: si + 1, what, effect: a.canva.name, trigger: a.trigger === "onClick" ? "on click" : (a.canva.step != null ? "with click" : "automatic") });
+        rows.push({ key: animKey(s, a), slide: si + 1, what, effect: a.canva.name, trigger: a.trigger === "onClick" ? "on click" : (a.canva.step != null ? "with click" : "automatic") });
       });
     });
     return rows;
@@ -930,7 +1026,9 @@
     const clicks = ir.slides.reduce((n, s) => n + s.animations.filter((a) => isRegular(a) && a.trigger === "onClick").length, 0);
     const videos = ir.slides.reduce((n, s) => n + s.animations.filter((a) => a.effect === "play").length, 0);
     const videoLoops = ir.slides.reduce((n, s) => n + s.animations.filter((a) => a.effect === "play" && a.loop).length, 0);
-    return { slides, animations: anims, clickSteps: clicks, videos, videoLoops, title: ir.title };
+    // Videos that don't start automatically in Canva are left untouched (PowerPoint's default: play on click)
+    const videosManual = ir.slides.reduce((n, s) => n + s.elements.filter((e) => e.type === "video" && e.autoplay === false).length, 0);
+    return { slides, animations: anims, clickSteps: clicks, videos, videoLoops, videosManual, title: ir.title };
   }
 
   return { _embeddedFaces: embeddedFaces, DEFAULTS, ELEMENT_ANIMS, TO_PPT, jsUnescape, loadBootstrap, findPages, convert, extractFromHtml, buildTimingXml, buildTransitionXml, injectIntoPptx, summarize, breakdown, listAnimations, supportData };
