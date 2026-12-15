@@ -110,6 +110,13 @@
     return v && typeof v === "object" && typeof v.A === "string" ? v : null;
   }
 
+  // Volume of a Canva video: e.a.I.G is the volume (0..1, 1 = full); the key is absent when the video is muted
+  // (seen by comparing the same video muted and not muted).
+  function soundOf(v) {
+    const vol = typeof v.G === "number" ? Math.max(0, Math.min(1, v.G)) : 0;
+    return { volume: vol, mute: vol === 0 };
+  }
+
   // Videos nested anywhere inside a Canva group (children are in e.c), in drawing order
   function groupVideos(children, out) {
     for (const c of children || []) {
@@ -135,7 +142,7 @@
       const sn = pi + 1;
       const c = p.C || {};
       ir.deck.width = c.A || 1920; ir.deck.height = c.B || 1080;
-      const slide = { id: "s" + sn, elements: [], animations: [] };
+      const slide = { id: "s" + sn, elements: [], animations: [], media: [] };
       if (p.O) {
         slide.transition = { type: "fade", duration: (p.O.B || 500000) / 1e6 };
         warnings.push(`Slide ${sn}: has a page transition to the next slide; its exact type can't be read yet, so a fade is used.`);
@@ -153,26 +160,31 @@
         if (t) el.text = t;
         slide.elements.push(el);
 
-        // Videos that must start automatically: the element itself, or the videos inside it when it is a group.
-        // PowerPoint needs an explicit "play" step (and a loop flag) for that. A video that does not autoplay in
-        // Canva gets no step at all, so it keeps PowerPoint's default (play on click).
+        // Videos that need something in PowerPoint: start automatically, and/or be muted / have a lower volume.
+        // PowerPoint stores both in the slide timing (a "play" step, a media node). A video that neither autoplays
+        // nor changes sound in Canva is left alone (PowerPoint's default: play on click, full volume).
         const vid = videoOf(e);
         const vids = [];
         const playFor = (v) => ({ target: v.id, effect: "play", loop: v.loop, durationMs: 1, canva: { id: null, name: v.loop ? "Play video (loop)" : "Play video", step: null } });
+        const wanted = (autoplay, snd) => autoplay || snd.mute || snd.volume < 1;
         if (vid) {
+          const snd = soundOf(vid);
           el.type = "video";
           el.loop = vid.F === "B";
           el.autoplay = vid.I === true;
-          if (el.autoplay) vids.push({ id, loop: el.loop });
+          el.muted = snd.mute;
+          el.volume = snd.volume;
+          if (wanted(el.autoplay, snd)) vids.push({ id, loop: el.loop, autoplay: el.autoplay, mute: snd.mute, volume: snd.volume });
         } else if (Array.isArray(e.c)) {
           groupVideos(e.c, []).forEach(({ c, v }, k) => {
             const cid = c._ || `${id}v${k}`;
-            const loop = v.F === "B", autoplay = v.I === true;
+            const loop = v.F === "B", autoplay = v.I === true, snd = soundOf(v);
             // parent/videoIndex let the converter find this video inside the group's PPTX counterpart
-            slide.elements.push({ id: cid, type: "video", parent: id, videoIndex: k, x: c.B || 0, y: c.A || 0, w: c.D, h: c.C, z: ei, loop, autoplay });
-            if (autoplay) vids.push({ id: cid, loop, inGroup: true });
+            slide.elements.push({ id: cid, type: "video", parent: id, videoIndex: k, x: c.B || 0, y: c.A || 0, w: c.D, h: c.C, z: ei, loop, autoplay, muted: snd.mute, volume: snd.volume });
+            if (wanted(autoplay, snd)) vids.push({ id: cid, loop, autoplay, mute: snd.mute, volume: snd.volume, inGroup: true });
           });
         }
+        vids.forEach((v) => slide.media.push({ target: v.id, mute: v.mute, volume: v.volume }));
 
         let z = e.Z;
         if (z == null && e.W && typeof e.W === "object") { const v = Object.values(e.W)[0]; if (v != null) z = v; }
@@ -183,7 +195,7 @@
           if (st.B !== "B" || st.C !== "B") warnings.push(`Slide ${sn}: unknown step type (B=${st.B}, C=${st.C}); treated as "Appear".`);
           x = { name: "Appear", B: {} };
         }
-        if (!x) { vids.forEach((v) => plays.push(playFor(v))); return; } // no entrance animation: plays when the slide appears
+        if (!x) { vids.forEach((v) => { if (v.autoplay) plays.push(playFor(v)); }); return; } // no entrance animation: plays when the slide appears
         const aid = x.A;
         const name = x.name || ELEMENT_ANIMS[aid] || `unknown-${aid}`;
         const o = x.B || {};
@@ -212,6 +224,7 @@
             // it then needs the group's entrance too, otherwise it would be visible before the group appears
             route(Object.assign({}, a, { target: v.id, copyOf: id, canva: Object.assign({}, a.canva) }));
           }
+          if (!v.autoplay) return; // sound settings only: nothing to play
           const pa = playFor(v);
           pa.canva.step = z;
           route(pa);
@@ -307,7 +320,7 @@
   }
 
   /** animations: [{target, effect, direction, durationMs, delayMs, trigger}]; spids: {target -> shape id} */
-  function buildTimingXml(animations, spids, warnings) {
+  function buildTimingXml(animations, spids, warnings, media) {
     const groups = []; // {auto, steps:[[anim,...],...]}
     for (const a of animations) {
       if (!(a.target in spids)) continue;
@@ -316,7 +329,11 @@
       else if (t === "afterPrevious") groups[groups.length - 1].steps.push([a]);
       else groups[groups.length - 1].steps[groups[groups.length - 1].steps.length - 1].push(a);
     }
-    if (!groups.length) return null;
+    // Sound settings per video; videos with settings but no "play" step keep PowerPoint's click-to-play behaviour
+    const mediaBy = new Map((media || []).filter((m) => m.target in spids).map((m) => [m.target, m]));
+    const played = new Set(animations.filter((a) => a.effect === "play" && a.target in spids).map((a) => a.target));
+    const manual = [...mediaBy.keys()].filter((t) => !played.has(t));
+    if (!groups.length && !manual.length) return null;
     let n = 2;
     const ids = { next: () => ++n };
     let out = "";
@@ -339,15 +356,27 @@
       const cond = '<p:cond delay="indefinite"/>' + (g.auto ? '<p:cond evt="onBegin" delay="0"><p:tn val="2"/></p:cond>' : "");
       out += `<p:par><p:cTn id="${outerId}" fill="hold"><p:stCondLst>${cond}</p:stCondLst><p:childTnLst>${stepsXml}</p:childTnLst></p:cTn></p:par>`;
     }
-    // One media node per played video; repeatCount="indefinite" is PowerPoint's "Loop until stopped"
-    let media = "";
+    // One media node per video; repeatCount="indefinite" is PowerPoint's "Loop until stopped",
+    // mute="1" its "Mute", vol the volume (100000 = full)
+    const soundAttr = (m) => (!m ? ' vol="80000"' : m.mute ? ' vol="80000" mute="1"' : ` vol="${Math.round(m.volume * 100000)}"`);
+    const mediaNode = (spid, m, loop) => `<p:video><p:cMediaNode${soundAttr(m)}><p:cTn id="${ids.next()}"${loop ? ' repeatCount="indefinite"' : ""} fill="hold" display="0"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:endCondLst><p:cond evt="onStopAudio" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:endCondLst></p:cTn><p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl></p:cMediaNode></p:video>`;
+    let media2 = "";
     const seenMedia = new Set();
     for (const a of animations) {
       if (a.effect !== "play" || !(a.target in spids) || seenMedia.has(a.target)) continue;
       seenMedia.add(a.target);
-      media += `<p:video><p:cMediaNode vol="80000"><p:cTn id="${ids.next()}"${a.loop ? ' repeatCount="indefinite"' : ""} fill="hold" display="0"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:endCondLst><p:cond evt="onStopAudio" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:endCondLst></p:cTn><p:tgtEl><p:spTgt spid="${spids[a.target]}"/></p:tgtEl></p:cMediaNode></p:video>`;
+      media2 += mediaNode(spids[a.target], mediaBy.get(a.target), a.loop);
     }
-    return `<p:timing xmlns:p="${NS_P}"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>${out}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>${media}</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`;
+    // Click-to-play videos, written the way PowerPoint writes them: an interactive sequence (click toggles play/pause)
+    let interactive = "";
+    for (const t of manual) {
+      const sp = spids[t], tg = `<p:tgtEl><p:spTgt spid="${sp}"/></p:tgtEl>`;
+      const seqId = ids.next(), a1 = ids.next(), a2 = ids.next(), a3 = ids.next(), a4 = ids.next();
+      interactive += `<p:seq concurrent="1" nextAc="seek"><p:cTn id="${seqId}" restart="whenNotActive" fill="hold" evtFilter="cancelBubble" nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick" delay="0">${tg}</p:cond></p:stCondLst><p:endSync evt="end" delay="0"><p:rtn val="all"/></p:endSync><p:childTnLst><p:par><p:cTn id="${a1}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="${a2}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="${a3}" presetID="2" presetClass="mediacall" presetSubtype="0" fill="hold" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:cmd type="call" cmd="togglePause"><p:cBhvr><p:cTn id="${a4}" dur="1" fill="hold"/>${tg}</p:cBhvr></p:cmd></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:nextCondLst><p:cond evt="onClick" delay="0">${tg}</p:cond></p:nextCondLst></p:seq>`;
+      media2 += mediaNode(sp, mediaBy.get(t), false);
+    }
+    const mainSeq = groups.length ? `<p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>${out}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>` : "";
+    return `<p:timing xmlns:p="${NS_P}"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>${mainSeq}${interactive}${media2}</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`;
   }
 
   function buildTransitionXml(t) {
@@ -859,9 +888,16 @@
    * the same place in the stacking order (below the group if it was its bottom shape, above it otherwise).
    * Returns { shape } (a shapeInfo-like entry) or { error }.
    */
-  function takeVideoOutOfGroup(group, k) {
+  function takeVideoOutOfGroup(group, k, cache) {
     if (group.localName === "pic" && firstDesc(group, "videoFile")) return { shape: { id: firstDesc(group, "cNvPr").getAttribute("id"), node: group, video: true } };
-    const pics = Array.from(group.getElementsByTagNameNS(NS_P, "pic")).filter((p) => firstDesc(p, "videoFile"));
+    // The list is read once per group: taking a video out must not shift the index of the next ones
+    let info = cache && cache.get(group);
+    if (!info) {
+      const drawn0 = Array.from(group.getElementsByTagName("*")).filter((n) => n.namespaceURI === NS_P && (n.localName === "sp" || n.localName === "pic"));
+      info = { pics: Array.from(group.getElementsByTagNameNS(NS_P, "pic")).filter((p) => firstDesc(p, "videoFile")), first: drawn0[0] };
+      if (cache) cache.set(group, info);
+    }
+    const pics = info.pics;
     const pic = pics[k] || (pics.length === 1 ? pics[0] : null);
     if (!pic) return { error: "no video found inside the matching PPTX group" };
     const xfrmOf2 = (n) => { const pr = kids(n, n.localName === "grpSp" ? "grpSpPr" : "spPr")[0]; return pr && kids(pr, "xfrm")[0]; };
@@ -880,8 +916,7 @@
     }
     off.setAttribute("x", String(Math.round(x))); off.setAttribute("y", String(Math.round(y)));
     ext.setAttribute("cx", String(Math.round(w))); ext.setAttribute("cy", String(Math.round(h)));
-    const drawn = Array.from(group.getElementsByTagName("*")).filter((n) => n.namespaceURI === NS_P && (n.localName === "sp" || n.localName === "pic"));
-    const bottom = drawn[0] === pic;
+    const bottom = info.first === pic; // the group's bottom shape stays below the group
     pic.parentNode.removeChild(pic);
     group.parentNode.insertBefore(pic, bottom ? group : group.nextSibling);
     return { shape: { id: firstDesc(pic, "cNvPr").getAttribute("id"), node: pic, video: true } };
@@ -924,14 +959,16 @@
       const byId = new Map(s.elements.map((e) => [e.id, e]));
       const used = new Set(), spids = {};
       let unmatched = 0;
+      const groupCache = new Map(); // per slide: videos found in each PPTX group
       const matched = new Map(); // one Canva element always maps to the same PPTX shape (e.g. a video that also has an entrance animation)
       const resolve = (el) => {
         if (matched.has(el.id)) return matched.get(el.id);
         let shape = null;
         if (el.parent) { // a video inside a group: find the group first, then take the video out of it
           const pel = byId.get(el.parent), g = pel && resolve(pel);
-          const r = g ? takeVideoOutOfGroup(g.node, el.videoIndex || 0) : null;
+          const r = g ? takeVideoOutOfGroup(g.node, el.videoIndex || 0, groupCache) : null;
           shape = r && r.shape || null;
+          if (shape && g.node !== shape.node) warnings.push(`Slide ${i + 1}: a video inside a group was taken out of it (PowerPoint can't control a video inside a group); it follows the group's entrance.`);
           if (!shape) { unmatched++; warnings.push(`Slide ${i + 1}: couldn't set up a video inside a group (${r && r.error ? r.error : "group not found in the PPTX"}); its autoplay was skipped.`); }
         } else {
           const { shape: sh, cost } = matchShape(el, shapes, scale, used);
@@ -949,11 +986,20 @@
         if (a.effect === "play" && !shape.video) { warnings.push(`Slide ${i + 1}: the matching PPTX shape isn't a video; its autoplay/loop was skipped.`); continue; }
         spids[a.target] = shape.id;
       }
+      // Sound settings (mute / volume), also for videos that don't autoplay
+      const mediaList = [];
+      for (const m of s.media || []) {
+        const el = byId.get(m.target);
+        const shape = el && resolve(el);
+        if (!shape || !shape.video) continue;
+        spids[m.target] = shape.id;
+        mediaList.push(m);
+      }
       const sub = [];
       const trXml = buildTransitionXml(s.transition);
       if (trXml) sub.push(trXml);
       const wl = [];
-      const tmXml = buildTimingXml(s.animations, spids, wl);
+      const tmXml = buildTimingXml(s.animations, spids, wl, mediaList);
       wl.forEach((w) => warnings.push(`Slide ${i + 1}: ${w}`));
       if (tmXml) sub.push(tmXml);
       const extLst = Array.from(root.childNodes).find((c) => c.nodeType === 1 && c.localName === "extLst");
@@ -978,6 +1024,7 @@
         auto: s.animations.filter((a) => isRegular(a) && a.trigger !== "onClick").length,
         videos: s.animations.filter((a) => a.effect === "play" && a.target in spids).length,
         videoLoops: s.animations.filter((a) => a.effect === "play" && a.loop && a.target in spids).length,
+        videosMuted: mediaList.filter((m) => m.mute).length,
         transition: !!s.transition,
       });
     }
@@ -1028,7 +1075,8 @@
     const videoLoops = ir.slides.reduce((n, s) => n + s.animations.filter((a) => a.effect === "play" && a.loop).length, 0);
     // Videos that don't start automatically in Canva are left untouched (PowerPoint's default: play on click)
     const videosManual = ir.slides.reduce((n, s) => n + s.elements.filter((e) => e.type === "video" && e.autoplay === false).length, 0);
-    return { slides, animations: anims, clickSteps: clicks, videos, videoLoops, videosManual, title: ir.title };
+    const videosMuted = ir.slides.reduce((n, s) => n + s.elements.filter((e) => e.type === "video" && e.muted).length, 0);
+    return { slides, animations: anims, clickSteps: clicks, videos, videoLoops, videosManual, videosMuted, title: ir.title };
   }
 
   return { _embeddedFaces: embeddedFaces, DEFAULTS, ELEMENT_ANIMS, TO_PPT, jsUnescape, loadBootstrap, findPages, convert, extractFromHtml, buildTimingXml, buildTransitionXml, injectIntoPptx, summarize, breakdown, listAnimations, supportData };
